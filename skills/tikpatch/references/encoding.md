@@ -8,17 +8,36 @@ Use these to fix a file before patching (SKILL.md step 2). Name the output
 - [Audio or container only](#audio-or-container-only-video-copied)
 - [1440p and 4K](#1440p-and-4k-only-when-asked)
 
+All full encodes are **two-pass x264 at 3.3 Mbps** (max 4.3), the default since v0.2. Run
+the same command twice: first with `-pass 1 -an -f null /dev/null` in place of the audio
+flags and output file (Windows: `NUL` instead of `/dev/null`), then with `-pass 2` and the
+real output. `GOP` = 2 × FPS and `KEYMIN` = FPS (60 fps: `-g 120 -keyint_min 60`).
+
+Why 3.3 Mbps: TikTok's own best re-encodes of top setup videos (Nov 2026, 11 posts with up to
+5.4M views) were HEVC at 0.6-3.3 Mbps. On real 1080p60 night footage x264 scored VMAF 92.9 at
+3.3 Mbps vs 95.1 at 10 Mbps and 89.9 at 1.5 Mbps, so 3.3 is the knee. A passthrough post at
+3.3 Mbps also streams without stutter. Use a higher rate only when the user asks.
+
 ## Full delivery encode, SDR source
 
 ```bash
+ffmpeg -y -i INPUT -map 0:v:0 \
+  -vf "scale='if(gt(iw,ih),-2,1080)':'if(gt(iw,ih),1080,-2)':flags=lanczos,format=yuv420p" \
+  -fps_mode cfr -r FPS \
+  -c:v libx264 -profile:v high -preset slow -b:v 3.3M -maxrate 4.3M -bufsize 4.3M -g GOP -keyint_min KEYMIN -pass 1 \
+  -an -f null /dev/null
+
 ffmpeg -i INPUT -map 0:v:0 -map 0:a:0 \
   -vf "scale='if(gt(iw,ih),-2,1080)':'if(gt(iw,ih),1080,-2)':flags=lanczos,format=yuv420p" \
   -fps_mode cfr -r FPS \
-  -c:v libx264 -profile:v high -preset slow -b:v 25M -maxrate 30M -bufsize 50M \
+  -c:v libx264 -profile:v high -preset slow -b:v 3.3M -maxrate 4.3M -bufsize 4.3M -g GOP -keyint_min KEYMIN -pass 2 \
   -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
-  -c:a aac -b:a 320k -ar 48000 -ac 2 \
+  -c:a aac -b:a 256k -ar 48000 -ac 2 \
   -movflags +faststart -write_tmcd 0 OUTPUT_tiktok.mp4
 ```
+
+Write option lists out like this rather than in a shell variable: zsh (the macOS default) does
+not split an unquoted `$VAR` into separate arguments.
 
 - The scale expression sets the short side to 1080 and keeps the aspect ratio, for portrait and
   landscape. ffmpeg rotates phone footage upright during a normal software decode, so the
@@ -52,13 +71,14 @@ ffmpeg -hide_banner -filters | grep -E " (zscale|scale_vt) "
 ffmpeg -i INPUT -map 0:v:0 -map 0:a:0 \
   -vf "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,scale='if(gt(iw,ih),-2,1080)':'if(gt(iw,ih),1080,-2)':flags=lanczos" \
   -fps_mode cfr -r FPS \
-  -c:v libx264 -profile:v high -preset slow -b:v 25M -maxrate 30M -bufsize 50M \
+  -c:v libx264 -profile:v high -preset slow -b:v 3.3M -maxrate 4.3M -bufsize 4.3M -g GOP -keyint_min KEYMIN -pass 2 \
   -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
-  -c:a aac -b:a 320k -ar 48000 -ac 2 \
+  -c:a aac -b:a 256k -ar 48000 -ac 2 \
   -movflags +faststart -write_tmcd 0 OUTPUT_tiktok.mp4
 ```
 
-This is the standard ffmpeg tone-map chain, not verified on the machine this skill was written
+Run it twice as described at the top (pass 1 with `-pass 1 -an -f null /dev/null`). This is the
+standard ffmpeg tone-map chain, not verified on the machine this skill was written
 on (its ffmpeg has no zscale), so check a frame. If zscale complains about an unknown input
 transfer, give it explicitly in the first zscale: `tin=arib-std-b67:pin=bt2020:min=bt2020nc`
 for HLG, `tin=smpte2084:pin=bt2020:min=bt2020nc` for PQ. It is slow on 4K; that's expected.
@@ -70,13 +90,14 @@ ffmpeg -noautorotate -display_rotation 0 -hwaccel videotoolbox -hwaccel_output_f
   -map 0:v:0 -map 0:a:0 \
   -vf "scale_vt=w=W:h=H:color_matrix=bt709:color_primaries=bt709:color_transfer=bt709,hwdownload,format=p010le,ROTATE,format=yuv420p" \
   -fps_mode cfr -r FPS \
-  -c:v libx264 -profile:v high -preset slow -b:v 25M -maxrate 30M -bufsize 50M \
+  -c:v libx264 -profile:v high -preset slow -b:v 3.3M -maxrate 4.3M -bufsize 4.3M -g GOP -keyint_min KEYMIN -pass 2 \
   -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
-  -c:a aac -b:a 320k -ar 48000 -ac 2 \
+  -c:a aac -b:a 256k -ar 48000 -ac 2 \
   -movflags +faststart -write_tmcd 0 OUTPUT_tiktok.mp4
 ```
 
-With `-noautorotate`, frames arrive in their stored orientation, so fill in by hand:
+Run it twice as described at the top (pass 1 with `-pass 1 -an -f null /dev/null`). With
+`-noautorotate`, frames arrive in their stored orientation, so fill in by hand:
 
 - `W:H`: the stored width and height scaled so the short side is 1080 (stored 3840x2160 →
   `w=1920:h=1080`).
@@ -110,7 +131,7 @@ ffmpeg -i INPUT -map 0:v:0 -map 0:a:0 -c copy -movflags +faststart OUTPUT.mp4
 Fix the audio (mono, HE-AAC, PCM, MP3, other sample rates, or picking one of several tracks):
 
 ```bash
-ffmpeg -i INPUT -map 0:v:0 -map 0:a:N -c:v copy -c:a aac -b:a 320k -ar 48000 -ac 2 -movflags +faststart OUTPUT.mp4
+ffmpeg -i INPUT -map 0:v:0 -map 0:a:N -c:v copy -c:a aac -b:a 256k -ar 48000 -ac 2 -movflags +faststart OUTPUT.mp4
 ```
 
 Add a silent track when there is no audio:
@@ -122,7 +143,7 @@ ffmpeg -i INPUT -f lavfi -i anullsrc=r=48000:cl=stereo -map 0:v:0 -map 1:a:0 -c:
 
 ## 1440p and 4K (only when asked)
 
-Same full encode, with the short side and bitrate changed:
+Same full encode in a single pass (drop the `-pass` flags), with the short side and bitrate changed:
 
 | Tier | Short side (replace 1080 in the scale expression) | Bitrate flags |
 |---|---|---|

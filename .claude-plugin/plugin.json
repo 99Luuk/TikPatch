@@ -1,8 +1,8 @@
 {
   "name": "tikpatch",
   "displayName": "TikPatch",
-  "description": "Post videos to TikTok at full quality instead of TikTok's re-encode. Prepares a proper 1080p export, patches it so TikTok Web can serve your exact file, and checks the posted video afterwards.",
-  "version": "0.1.0",
+  "description": "Post videos to TikTok at full quality instead of TikTok's re-encode, with a clickable sound page. Prepares a proper 1080p export, patches it so TikTok Web can serve your exact file, and checks the posted video afterwards.",
+  "version": "0.2.0",
   "author": {
     "name": "Luuk Dekker"
   },

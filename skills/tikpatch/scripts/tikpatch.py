@@ -2,22 +2,31 @@
 """tikpatch: rebuild the "SL/SR quality method" MP4 layout locally, and inspect results.
 
 Commands
-  patch   IN.mp4 [OUT.mp4] [--variant NAME] [--label TEXT]   default variant: tail-pce
+  patch   IN.mp4 [OUT.mp4] [--variant NAME] [--label TEXT]   default variant: inband-lfe
   matrix  CLIP.mp4 [CLIP2.mp4 ...]     writes every test variant plus a control copy
   inspect FILE.mp4 [FILE2.mp4 ...]     layout, codecs, bitrates, encoder tags, verdict
   compare EXPORT.mp4 DOWNLOAD.mp4      byte-level check: passthrough or re-encoded
 
-The video and audio samples are never re-encoded or modified. The patch only
-rewrites the MP4 container:
-  * the original 'moov' is renamed to 'free' in place and a new 'moov' goes at the end
-  * a short tail of silent AAC frames (~0.35 s) is appended in its own 'mdat'
+The video samples are never re-encoded or modified. The patch only rewrites the MP4
+container. Both real-post variants move the original 'moov' to a 'free' box in place
+and write a new 'moov' at the end, after a small tail 'mdat':
+
+  inband-lfe (default, keeps a clickable sound page)
+  * the last 4 audio samples are re-pointed to 4 in-band AAC frames that hold only a
+    program config element (2 LFE channels) + END, the frames TikQuick "Orion" writes
+  * no frames are added and the audio description stays plain stereo; about 85 ms at
+    the very end of the audio is replaced, length and timing are unchanged
+
+  tail-pce (older method, NO sound page)
+  * a short tail of silent AAC frames (~0.35 s) is appended
   * the last 8 silent frames switch to a second sample description that declares the
     stereo pair as Side Left / Side Right (AAC program config element)
   * a clean duplicate of the audio track is added ('full' variant only)
 
-Tested 2026-11 (29 uploads): the SL/SR switch is what matters. Variants with it (full,
-tail-pce) passed through 12/12 on TikTok Web; tail, dup, moov-only, the control, app uploads
-and posts with a TikTok sound were all re-encoded (0/17).
+Tested 2026-11 on TikTok Web: SL/SR variants (full, tail-pce) passed through 12/12 but have
+no sound page; tail, dup, moov-only, the control, app uploads and posts with a TikTok sound
+were all re-encoded (0/17). inband-lfe passed through byte-identical WITH a clickable
+"original sound" (2026-11-30, 1080p60 H.264 at 3.3 Mbps).
 
 Input requirements: a normal (non-fragmented) MP4 with exactly one AAC-LC stereo
 audio track. Most editor exports (Premiere, Resolve, CapCut, AE/AME) qualify.
@@ -32,12 +41,15 @@ import struct
 import sys
 import tempfile
 
-VERSION = '1.1'
+VERSION = '1.2'
 CONTAINERS = {b'moov', b'trak', b'mdia', b'minf', b'stbl', b'edts', b'dinf'}
 # One raw AAC-LC frame of digital silence: a channel pair element with no spectral data.
 SILENT_FRAME = bytes([0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C])
 SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
 SWITCH_FRAMES = 8  # silent frames at the very end that use the SL/SR description
+LFE_FRAMES = 4     # inband-lfe: trailing audio samples replaced by PCE-only frames
+# TikQuick Orion v25 frame at 48 kHz: PCE (tag 0, LC, rate idx 3, 0 front/side/back, 2 LFE) + END.
+ORION_FRAME_48K = bytes.fromhex('a09800400128006400000350000038')
 
 VARIANTS = {
     # name: (tail, pce, dup)
@@ -49,6 +61,7 @@ VARIANTS = {
     'dup': (False, False, True),
 }
 VARIANT_HELP = {
+    'inband-lfe': 'last 4 audio frames -> in-band LFE PCE frames, keeps a sound page (default)',
     'full': 'everything (matches the public tools)',
     'moov-only': 'only moves the index to the end',
     'tail': 'silent tail only',
@@ -56,6 +69,7 @@ VARIANT_HELP = {
     'tail-dup': 'silent tail + duplicate track, no SL/SR switch',
     'dup': 'duplicate audio track only',
 }
+PATCH_VARIANTS = ['inband-lfe'] + list(VARIANTS)
 ALLOWED_AUDIO_STBL = {b'stsd', b'stsz', b'stsc', b'stts', b'stco', b'co64', b'ctts', b'stss',
                       b'stps', b'sdtp', b'sbgp', b'sgpd', b'free', b'skip'}
 
@@ -543,6 +557,134 @@ SIGNATURES = [b'x264 - core', b'x265 (build', b'Lavc', b'Lavf', b'NVIDIA', b'H.2
               b'Compressbase', b'tikpatch', b'vid:', b'TikTok']
 
 
+# ---------- inband-lfe (default) ----------
+
+def lfe_frame(freq_index):
+    """The Orion PCE-only AAC frame with its sampling_frequency_index set to the track's rate."""
+    bits = list(''.join(format(x, '08b') for x in ORION_FRAME_48K))
+    bits[9:13] = format(freq_index, '04b')  # id(3) tag(4) object(2) -> sampling_frequency_index
+    s = ''.join(bits)
+    return bytes(int(s[i:i + 8], 2) for i in range(0, len(s), 8))
+
+
+def is_lfe_tail(data):
+    """True when a tail mdat payload is LFE_FRAMES copies of an Orion PCE frame (any sample rate)."""
+    n = len(ORION_FRAME_48K)
+    if len(data) != n * LFE_FRAMES or data != data[:n] * LFE_FRAMES:
+        return False
+    return any(lfe_frame(i) == data[:n] for i in range(len(SAMPLE_RATES)))
+
+
+def lfe_repoint_tail(trak, tail_off, frame_len):
+    stbl = trak.get(b'mdia').get(b'minf').get(b'stbl')
+    for k in stbl.children:
+        need(k.type in ALLOWED_AUDIO_STBL, 'Unsupported audio sample table box: ' + k.type.decode('latin1'))
+    K = LFE_FRAMES
+
+    stsz = stbl.get(b'stsz')
+    d = stsz.data
+    const, count = u32(d, 4), u32(d, 8)
+    need(count > 2 * K and len(d) == 12 + (0 if const else 4 * count), 'Invalid audio sample sizes')
+    sizes = [const] * count if const else list(struct.unpack_from('>%dI' % count, d, 12))
+    sizes[-K:] = [frame_len] * K
+    stsz.data = p32(0, 0, count) + struct.pack('>%dI' % count, *sizes)
+
+    stco, co64 = stbl.find(b'stco'), stbl.find(b'co64')
+    need((stco is None) != (co64 is None), 'Expected exactly one chunk offset table')
+    co = stco or co64
+    w = 4 if co is stco else 8
+    E = table_count(co, w)
+    offsets = [rd(co.data, 8 + i * w, w) for i in range(E)]
+
+    stsc = stbl.get(b'stsc')
+    sn = table_count(stsc, 12)
+    runs = [struct.unpack_from('>III', stsc.data, 8 + 12 * i) for i in range(sn)]
+    need(sn > 0 and runs[0][0] == 1, 'Invalid audio chunk map')
+    per, desc = [], []
+    for i, (first, spc, di) in enumerate(runs):
+        last = runs[i + 1][0] - 1 if i + 1 < sn else E
+        need(first <= last and di == 1, 'Unsupported audio chunk map')
+        per += [spc] * (last - first + 1)
+        desc += [di] * (last - first + 1)
+    need(len(per) == E and sum(per) == count, 'Audio chunk map does not match sample count')
+
+    drop = K
+    while drop:
+        take = min(per[-1], drop)
+        per[-1] -= take
+        drop -= take
+        if per[-1] == 0:
+            per.pop(), desc.pop(), offsets.pop()
+    per.append(K), desc.append(1), offsets.append(tail_off)
+
+    new_runs = []
+    for i, (n, di) in enumerate(zip(per, desc)):
+        if not new_runs or new_runs[-1][1:] != [n, di]:
+            new_runs.append([i + 1, n, di])
+    stsc.data = p32(0, len(new_runs)) + b''.join(p32(*r) for r in new_runs)
+    big = w == 8 or max(offsets) > 0xFFFFFFFF
+    co.type = b'co64' if big else b'stco'
+    co.data = p32(0, len(offsets)) + b''.join(struct.pack('>Q' if big else '>I', o) for o in offsets)
+
+
+def build_lfe(src, dst, label, marker=True):
+    fsize = os.path.getsize(src)
+    with open(src, 'rb') as f:
+        top = scan_top(f, fsize)
+        for b in top:
+            need(b['type'] not in (b'moof', b'sidx', b'mfra', b'ssix'), 'Fragmented MP4 is not supported')
+            if b['type'] == b'free' and b['size'] > 16:
+                f.seek(b['at'] + b['hl'])
+                head = f.read(8)
+                need(not head.startswith(b'tikpatch/') and head[4:8] != b'mvhd',
+                     'This file already looks patched; use the original export')
+        moovs = [b for b in top if b['type'] == b'moov']
+        need(len(moovs) == 1, 'Expected one moov')
+        mv = moovs[0]
+        f.seek(mv['at'])
+        moov = parse_boxes(f.read(mv['size']))[0]
+
+    traks = [c for c in moov.children if c.type == b'trak']
+    sounds = [t for t in traks if handler(t) == b'soun']
+    need(len(sounds) == 1, 'Need exactly one audio track (found %d)' % len(sounds))
+    need(any(handler(t) == b'vide' for t in traks), 'No video track found')
+    stsd = sounds[0].get(b'mdia').get(b'minf').get(b'stbl').get(b'stsd')
+    rate, freq_index, _ = patched_stsd(stsd)  # validation only: AAC-LC stereo, one description
+
+    frame = lfe_frame(freq_index)
+    tail_box = make_box(b'mdat', frame * LFE_FRAMES)
+    lfe_repoint_tail(sounds[0], fsize + 8, len(frame))
+    marker_box = make_box(b'free', ('tikpatch/%s variant=inband-lfe label=%s' % (VERSION, label or '-')).encode()) if marker else b''
+    new_moov = moov.serialize()
+
+    fd, tmp = tempfile.mkstemp(prefix='.tikpatch-', suffix='.mp4', dir=os.path.dirname(os.path.abspath(dst)))
+    try:
+        with os.fdopen(fd, 'wb') as out, open(src, 'rb') as f:
+            shutil.copyfileobj(f, out, 8 * 1024 * 1024)
+            out.seek(mv['at'] + 4)
+            out.write(b'free')
+            for b in top:
+                if b['zero']:
+                    out.seek(b['at'])
+                    out.write(struct.pack('>I', b['size']))
+            out.seek(0, 2)
+            out.write(tail_box + marker_box + new_moov)
+        if os.path.exists(dst):
+            raise PatchError('Output exists, refusing to overwrite: ' + dst)
+        os.replace(tmp, dst)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return {'tail_frames': 0, 'rate': rate}
+
+
+def patch_file(src, dst, variant, label, marker=True):
+    if variant == 'inband-lfe':
+        return build_lfe(src, dst, label, marker=marker)
+    return build(src, dst, variant, label, marker=marker)
+
+
 def strings_with(buf, sigs):
     found = []
     for m in re.finditer(rb'[\x20-\x7e]{6,}', buf):
@@ -573,6 +715,11 @@ def inspect(path):
             if b['type'] in (b'free', b'skip') and b['size'] > 8:
                 f.seek(b['at'] + b['hl'])
                 frees.append(f.read(min(b['size'] - b['hl'], 300)))
+        tails = []
+        for b in top:
+            if b['type'] == b'mdat' and b['size'] < 4096:
+                f.seek(b['at'] + b['hl'])
+                tails.append(f.read(b['size'] - b['hl']))
         mdat = next((b for b in top if b['type'] == b'mdat'), None)
         sei = b''
         if mdat:
@@ -629,9 +776,11 @@ def inspect(path):
     print('    old moov kept as free:  %s' % ('yes' if old_moov_as_free else 'no'))
     print('    tiny tail mdat:         %s' % ('yes' if any(b['type'] == b'mdat' and b['size'] < 4096 for b in top) else 'no'))
     print('    SL/SR side-channel desc:%s' % (' yes' if slsr else ' no'))
+    lfe = any(is_lfe_tail(x) for x in tails)
+    print('    in-band LFE PCE tail:   %s' % ('yes' if lfe else 'no'))
     print('    audio tracks:           %d' % sounds)
     print('    tikpatch marker:        %s' % (marker.decode('ascii', 'replace') if marker else 'no'))
-    patched = slsr or marker or old_moov_as_free
+    patched = slsr or lfe or marker or old_moov_as_free
     if patched:
         print('verdict: container tricks are intact. If this file was downloaded from TikTok, '
               'TikTok served the uploaded file without re-encoding it (passthrough).')
@@ -721,7 +870,7 @@ def main(argv=None):
     p = sub.add_parser('patch', help='patch one video')
     p.add_argument('input')
     p.add_argument('output', nargs='?')
-    p.add_argument('--variant', choices=list(VARIANTS), default='tail-pce',
+    p.add_argument('--variant', choices=PATCH_VARIANTS, default='inband-lfe',
                    help='; '.join('%s: %s' % kv for kv in VARIANT_HELP.items()))
     p.add_argument('--label', help='text stored in a marker box, handy to recognise test uploads later')
     p.add_argument('--no-marker', action='store_true', help='do not write the tikpatch marker box')
@@ -741,11 +890,15 @@ def main(argv=None):
             dst = os.path.abspath(os.path.expanduser(a.output or default_out(src, a.variant)))
             need(src != dst, 'Output must differ from input')
             need(not os.path.exists(dst), 'Output exists, refusing to overwrite: ' + dst)
-            info = build(src, dst, a.variant, a.label, marker=not a.no_marker)
-            print('Saved %s (variant %s, %d silent frames at %d Hz)' % (dst, a.variant, info['tail_frames'], info['rate']))
+            info = patch_file(src, dst, a.variant, a.label, marker=not a.no_marker)
+            if a.variant == 'inband-lfe':
+                print('Saved %s (variant inband-lfe, last %d audio frames -> in-band LFE PCE at %d Hz)' % (dst, LFE_FRAMES, info['rate']))
+            else:
+                print('Saved %s (variant %s, %d silent frames at %d Hz)' % (dst, a.variant, info['tail_frames'], info['rate']))
         elif a.cmd == 'matrix':
             srcs = [os.path.abspath(os.path.expanduser(x)) for x in a.inputs]
-            plan = [('control', None, True)] + [(v, v, True) for v in VARIANTS] + [('full-nomarker', 'full', False)]
+            plan = ([('control', None, True)] + [(v, v, True) for v in VARIANTS] + [('full-nomarker', 'full', False)]
+                    + [('inband-lfe', 'inband-lfe', True)])
             stem = os.path.splitext(os.path.basename(srcs[0]))[0]
             outdir = os.path.abspath(os.path.expanduser(a.outdir or os.path.join(os.path.dirname(srcs[0]), stem + '_tests')))
             os.makedirs(outdir, exist_ok=True)
@@ -761,7 +914,7 @@ def main(argv=None):
                     shutil.copyfile(src, out)
                     what = 'untouched original (control)'
                 else:
-                    build(src, out, variant, '%02d-%s' % (n, name), marker=marker)
+                    patch_file(src, out, variant, '%02d-%s' % (n, name), marker=marker)
                     what = VARIANT_HELP[variant] if marker else 'same as full, without the tikpatch marker box'
                 print('%-28s %-26s %s' % (os.path.basename(out), os.path.basename(src)[:26], what))
             print('Written to ' + outdir)

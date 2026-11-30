@@ -2,19 +2,21 @@
 
 A Claude Code plugin that gets TikTok to post your video at the quality you exported, instead of TikTok's own re-encode (often 540p at about 1 Mbps).
 
-TikPatch changes only the MP4 container of your video. It adds a third of a second of silent audio, and the last frames of that silence are labelled as side channels. Uploaded through TikTok Web, a file patched this way is served to viewers exactly as you uploaded it. Your video and audio data are never re-encoded.
+TikPatch changes only the MP4 container of your video. It points the last 85 milliseconds of audio to a few special AAC frames that only describe the channel layout (the same frames TikQuick's "Orion" method writes). Uploaded through TikTok Web, a file patched this way is served to viewers exactly as you uploaded it, and the post keeps its clickable original sound. Your video is never re-encoded.
 
 ## What it does
 
 1. **Checks your video:** codec, resolution, bitrate, HDR and audio.
-2. **Makes a delivery file if needed:** 1080p H.264 at 25 Mbps, iPhone HDR converted to SDR, rotation fixed. An export that's already right is left alone.
+2. **Makes a delivery file if needed:** 1080p H.264 at 3.3 Mbps (two-pass), iPhone HDR converted to SDR, rotation fixed. An export that's already right is left alone.
 3. **Patches it** and confirms the patch is in place.
 4. **Tells you how to upload:** TikTok Web on a computer, without a TikTok sound or edits.
 5. **Checks the posted video** from its link: did TikTok serve your exact file, or re-encode it?
 
-## The trade-off
+## The one rule
 
-A post that keeps full quality this way has **no clickable sound page**. In testing, every way to get a sound page (adding a TikTok sound, uploading through the phone app) made TikTok re-encode the video. Credit the song in your caption instead.
+Don't add a TikTok sound or edit the video in TikTok. Put your music in the export itself: the post then gets a clickable "original sound" page. Adding a TikTok library sound, or uploading through the phone app, made TikTok re-encode the video in every test.
+
+The older method (`--variant tail-pce`, the default before v0.2) also keeps full quality but gives the post no sound page.
 
 ## Install
 
@@ -57,12 +59,12 @@ TikPatch collects, stores and sends no personal data. Your videos stay on your c
 
 ## What was tested
 
-In November 2026, every patched video uploaded through TikTok Web passed through untouched, checked frame by frame, from 1080p up to 4K at 60 fps. Uploads through the phone app, posts with a TikTok sound and unpatched files were all re-encoded. These results come from one test account.
+In November 2026, every patched video uploaded through TikTok Web passed through untouched, checked frame by frame, from 1080p up to 4K at 60 fps. The default method was verified byte-for-byte on a real post at 1080p60 and 3.3 Mbps, with its sound page intact. Uploads through the phone app, posts with a TikTok sound and unpatched files were all re-encoded. These results come from a small number of accounts.
 
 ## Caveats
 
 - TikPatch relies on a quirk in how TikTok processes uploads. TikTok can change that at any time.
-- With passthrough, viewers get your exact file with no lower-quality fallback. Keep exports around 1080p and 20 to 30 Mbps so they stream smoothly. TikPatch does this by default.
+- With passthrough, viewers get your exact file with no lower-quality fallback. TikPatch exports 1080p at 3.3 Mbps by default: about what TikTok serves for its best-looking videos, and it streams smoothly everywhere. Ask for a higher bitrate if you want one.
 - TikPatch is an independent project. It is not affiliated with or endorsed by TikTok or ByteDance.
 
 ## License
